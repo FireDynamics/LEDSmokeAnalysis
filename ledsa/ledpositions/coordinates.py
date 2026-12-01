@@ -1,57 +1,34 @@
 import os
 import warnings
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
-from scipy import linalg
 from scipy.optimize import curve_fit
 
-from ledsa.core.ConfigData import ConfigData
+from ledsa.core.ConfigData import EQUAL_SPACING, PIXEL_INTERPOLATION, ConfigData
 from ledsa.core.file_handling import read_table
 
 warnings.filterwarnings("ignore",
                         message="Covariance of the parameters could not be estimated")  # TODO: Find a better workaround for not letting tests crash
 
+# Number of neighbouring spacings on each side that tell how far apart two adjacent LEDs appear in the image. The
+# distance changes along the strip with the perspective and the distortion of the lens, so only close ones do.
+NUM_NEIGHBOUR_SPACINGS = 7
 
-class LED:
-    """
-    Represents an LED with its physical position and pixel position.
+# Largest deviation of a distance in the image from a whole number of spacings. Beyond it, the number of LEDs missing
+# in between is not certain, or one of the LEDs is none, but a reflection for example.
+MAX_SPACING_DEVIATION = 0.3
 
-    :ivar led_id: The LED's identifier.
-    :vartype led_id: float
-    :ivar pos: The LED's 3D position.
-    :vartype pos: np.ndarray
-    :ivar pix_pos: The LED's pixel position in 2D space.
-    :vartype pix_pos: np.ndarray
-    """
-    def __init__(self, led_id=None, pos=None, pix_pos=None):
-        self.id = led_id
-        self.pos = pos
-        self.pix_pos = pix_pos
+# Largest gap in spacings whose number of missing LEDs is taken as certain. The distance between adjacent LEDs is not
+# known within the gap, so a longer one may be off by a whole spacing without deviating from a whole number.
+MAX_CERTAIN_SPACINGS = 10
 
-    def conversion_matrix(self, led2) -> np.ndarray:
-        """
-        Compute a conversion matrix between the current LED and another LED.
+# Difference [m] between the length of a strip counted in spacings and the distance of its edge coordinates that is
+# accepted as the uncertainty of a tape measure.
+LENGTH_TOLERANCE = 0.02
 
-        :param led2: Another LED instance.
-        :type led2: LED
-        :return: The conversion matrix between the two LEDs.
-        :rtype: np.ndarray
-        """
-        a = np.array([self.pix_pos, led2.pix_pos]).reshape(2, 2)
-        b = np.array([self.pos, led2.pos]).reshape(2, 3)
-        x = linalg.solve(a, b, assume_a='gen')
-        return np.transpose(x)
-
-    def get_led_array(self, led2) -> np.ndarray:
-        """
-        Compute the X and Y pixel delta between the current LED and another LED.
-
-        :param led2: Another LED instance.
-        :type led2: LED
-        :return: The X and Y pixel delta between the two LEDs.
-        :rtype: np.ndarray
-        """
-        return led2.pix_pos - self.pix_pos
+# Number of doubtful distances a warning names, so that a strip full of them does not flood the output.
+MAX_NAMED_SPACINGS = 5
 
 
 def calculate_coordinates() -> None:
@@ -66,12 +43,20 @@ def calculate_coordinates() -> None:
     print(f"\nCoordinates successfully saved in {file_path}")
 
 
-# calculates from the measured room coordinates of two points per led array the room coordinates of each other point by
-# calculating the linear transformation between pixel and room coordinates and applying it to the projection of each led
-# onto the corresponding LED array
 def _calculate_3d_coordinates() -> np.ndarray:
     """
-    Calculate the 3D coordinates of LEDs using a configuration and search areas.
+    Calculate the 3D coordinates of the LEDs from the measured coordinates of the two edge LEDs of every LED array.
+
+    By default, the LEDs are placed at equal spacings between the edge LEDs, see _number_leds. Where an LED appears
+    between them in the image only tells its number on the strip, as the perspective and the distortion of the lens
+    shift it there. This holds for straight strips on which the LEDs have the same distance from each other.
+
+    The legacy placement of LEDSA up to 0.13.0, led_placement = pixel_interpolation, takes the place of an LED
+    between the edge LEDs in the image as its place on the strip. It neither needs nor uses the numbers of the
+    LEDs, so they are only counted if the length of the strip is to be checked with led_pitch.
+
+    A config that does not name the placement gets equal spacings. This changes the results of a config written by
+    an earlier version, so it is reported once and written to the config.
 
     :return: An array containing the LED IDs, the pixel positions and the 3D coordinates of the LEDs.
     :rtype: np.ndarray
@@ -84,38 +69,179 @@ def _calculate_3d_coordinates() -> np.ndarray:
         conf.in_led_array_edge_coordinates()
         conf.save()
     led_coordinates = conf.get2dnparray('analyse_positions', 'led_array_edge_coordinates', 6, float)
+    led_pitch = conf.get_led_pitch()
+    configured_placement = conf.get_led_placement()
+    led_placement = configured_placement or EQUAL_SPACING
+    if led_placement == PIXEL_INTERPOLATION:
+        print(f'The LEDs are placed with the legacy led_placement = {PIXEL_INTERPOLATION}, which ignores the '
+              f'perspective and the distortion of the lens.')
     print("Loaded coordinates from config.ini:")
     print(led_coordinates)
 
     # loop over the led-arrays
-    for ledarray in range(int(conf['analyse_positions']['num_arrays'])):
-        file_path = os.path.join('analysis', f'led_array_indices_{ledarray:03d}.csv')
-        led_array_indices = read_table(file_path)
-
-        # get the edge leds of an array to calculate from them the conversion matrix for this array
+    for led_array in range(int(conf['analyse_positions']['num_arrays'])):
+        file_path = os.path.join('analysis', f'led_array_indices_{led_array:03d}.csv')
         # The LED array indices file holds the array in the reverse order of led_array_edge_indices,
         # so its last entry is the LED whose coordinates come first in led_array_edge_coordinates.
-        idx = np.where(search_areas[:, 0] == led_array_indices[-1])[0]
-        pos = led_coordinates[ledarray][0:3]
-        pix_pos = np.array([search_areas[idx, 1], search_areas[idx, 2]])
-        top_led = LED(led_array_indices[-1], pos, pix_pos)
+        led_ids = read_table(file_path, dtype=int)[::-1]
+        rows = [np.flatnonzero(search_areas[:, 0] == led_id)[0] for led_id in led_ids]
+        first_edge, last_edge = led_coordinates[led_array, :3], led_coordinates[led_array, 3:]
 
-        idx = np.where(search_areas[:, 0] == led_array_indices[0])[0]
-        pos = led_coordinates[ledarray, 3:6]
-        pix_pos = np.array([search_areas[idx, 1], search_areas[idx, 2]])
-        bot_led = LED(led_array_indices[0], pos, pix_pos)
+        places = _project_on_led_array(search_areas[rows, 1:3], led_array)
+        if led_placement == EQUAL_SPACING or led_pitch is not None:
+            led_numbers = _number_leds(places, led_ids, led_array, led_placement)
+            _check_length(led_array, len(led_ids), led_numbers[-1], np.linalg.norm(last_edge - first_edge),
+                          led_pitch)
+            if led_placement == EQUAL_SPACING:
+                places = led_numbers
+        search_areas[rows, -3:] = first_edge + np.outer(places / places[-1], last_edge - first_edge)
 
-        x = top_led.conversion_matrix(bot_led)
-        led_array = top_led.get_led_array(bot_led)
-
-        # loop over all leds in the array
-        for led in led_array_indices:
-            idx = np.where(search_areas[:, 0] == led)[0]
-            pix_pos = np.array([search_areas[idx, 1], search_areas[idx, 2]])
-            pix_pos = _orth_projection(pix_pos, led_array, top_led.pix_pos)
-            pos = np.transpose(x @ pix_pos)
-            search_areas[idx, -3:] = pos
+    if configured_placement is None:
+        print(f'Note: config.ini did not set led_placement, so the LEDs were placed at equal spacings, and '
+              f'led_placement = {led_placement} was added to it. LEDSA up to 0.13.0 interpolated their pixel '
+              f'positions instead, so the coordinates differ from earlier ones. To get those, set '
+              f'led_placement = {PIXEL_INTERPOLATION} and run -coord again.')
+        conf['analyse_positions']['led_placement'] = led_placement
+        conf.save()
     return search_areas
+
+
+def _project_on_led_array(pixel_positions: np.ndarray, led_array: int) -> np.ndarray:
+    """
+    Project the pixel positions of the LEDs of an array onto the line through its edge LEDs.
+
+    :param pixel_positions: Pixel positions of the LEDs, from the first to the last edge LED.
+    :type pixel_positions: np.ndarray
+    :param led_array: Index of the LED array, for the error message.
+    :type led_array: int
+    :return: Distances in pixels of the projected LEDs from the first edge LED, towards the last one.
+    :rtype: np.ndarray
+    :raises ValueError: If the edge LEDs are at the same pixel position, as for an array of a single LED.
+    """
+    direction = pixel_positions[-1] - pixel_positions[0]
+    if not direction.any():
+        raise ValueError(f'The edge LEDs of LED array {led_array} are at the same pixel position, so the positions '
+                         f'of its LEDs cannot be calculated. Check led_array_edge_indices in config.ini: an LED '
+                         f'array needs two different edge LEDs.')
+    return (pixel_positions - pixel_positions[0]) @ direction / np.linalg.norm(direction)
+
+
+def _number_leds(positions: np.ndarray, led_ids: Sequence[int], led_array: int, led_placement: str) -> np.ndarray:
+    """
+    Number the LEDs of an array along the strip, starting with 0 at the first edge LED.
+
+    LEDs that are missing from the array, because they are dead, were not found or are ignored, are counted as
+    well. Their IDs do not tell, because step 2 numbers the LEDs consecutively, but they leave a gap of a whole
+    number of spacings in the image. The gaps that are found are printed, the doubtful ones are warned about.
+
+    :param positions: Positions of the LEDs along the array in pixels, from the first to the last edge LED.
+    :type positions: np.ndarray
+    :param led_ids: IDs of the LEDs in the same order.
+    :type led_ids: Sequence[int]
+    :param led_array: Index of the LED array, for the messages.
+    :type led_array: int
+    :param led_placement: How the LEDs are placed, which tells what a wrong number affects.
+    :type led_placement: str
+    :return: The numbers of the LEDs in the given order. The one of the last edge LED is the number of spacings
+        between the edge LEDs.
+    :rtype: np.ndarray
+    """
+    # Step 2 may take two LEDs in the wrong order, the positions along the strip put them right
+    order = np.argsort(positions, kind='stable')
+    num_steps, distances = _count_spacings(np.diff(positions[order]))
+
+    doubtful = []
+    for i, (steps, distance) in enumerate(zip(num_steps, distances)):
+        between = f'LED {led_ids[order[i]]} and LED {led_ids[order[i + 1]]}'
+        if steps > 1:
+            print(f'LED array {led_array}: {steps - 1} missing LED(s) between {between}')
+        if abs(distance - steps) > MAX_SPACING_DEVIATION or steps > MAX_CERTAIN_SPACINGS:
+            doubtful.append(f'{between} ({distance:.2f} spacings, taken as {steps})')
+    if doubtful:
+        named = '; '.join(doubtful[:MAX_NAMED_SPACINGS])
+        if len(doubtful) > MAX_NAMED_SPACINGS:
+            named += f'; and {len(doubtful) - MAX_NAMED_SPACINGS} more'
+        if led_placement == EQUAL_SPACING:
+            effect = 'The LEDs are placed at equal spacings, so a wrong number shifts the LEDs of the array.'
+        else:
+            effect = (f'With led_placement = {led_placement}, a wrong number does not shift the LEDs, but the '
+                      f'length compared with led_pitch is wrong.')
+        warnings.warn(f'LED array {led_array}: the number of LED spacings is uncertain between {named}. {effect} Check '
+                      f'plots/led_search_areas.plot_reordered.pdf for reflections, missing LEDs and strips on '
+                      f'which the LEDs do not have the same distance from each other.')
+
+    led_numbers = np.empty(len(order), dtype=int)
+    led_numbers[order] = np.concatenate(([0], np.cumsum(num_steps)))
+    return led_numbers - led_numbers[0]
+
+
+def _count_spacings(pixel_distances: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Count the LED spacings that lie between successive LEDs of a strip, 1 for adjacent LEDs.
+
+    A distance is divided by the length of a spacing at its place, which is taken from the distances next to it.
+    The numbers of spacings in those are not known at first, so the calculation starts with the median of the
+    distances, which a few gaps do not change. It is repeated with the mean spacing of the neighbours, which is
+    more precise than the median of distances in whole pixels, until the numbers no longer change.
+
+    :param pixel_distances: Distances in pixels between successive LEDs along the strip.
+    :type pixel_distances: np.ndarray
+    :return: The numbers of spacings, and the distances in spacings they were rounded from.
+    :rtype: tuple[np.ndarray, np.ndarray]
+    """
+    num_distances = len(pixel_distances)
+    if num_distances < 2:  # there is no other distance to compare it with
+        return np.ones(num_distances, dtype=int), np.ones(num_distances)
+
+    windows = [np.arange(max(i - NUM_NEIGHBOUR_SPACINGS, 0), min(i + NUM_NEIGHBOUR_SPACINGS + 1, num_distances))
+               for i in range(num_distances)]
+    spacings = np.array([np.median(pixel_distances[window]) for window in windows])
+    num_steps = _round_to_steps(pixel_distances, spacings)
+    neighbours = [window[window != i] for i, window in enumerate(windows)]
+    for _ in range(20):  # a few rounds are enough, the limit only guards against alternating numbers
+        spacings = np.array([pixel_distances[i].sum() / num_steps[i].sum() for i in neighbours])
+        previous, num_steps = num_steps, _round_to_steps(pixel_distances, spacings)
+        if np.array_equal(num_steps, previous):
+            break
+    return num_steps, pixel_distances / spacings
+
+
+def _round_to_steps(pixel_distances: np.ndarray, spacings: np.ndarray) -> np.ndarray:
+    """Round the distances to whole numbers of spacings of at least 1, as no two LEDs are at the same place."""
+    return np.maximum(np.rint(pixel_distances / spacings), 1).astype(int)
+
+
+def _check_length(led_array: int, num_leds: int, num_spacings: int, edge_distance: float,
+                  led_pitch: Optional[float]) -> None:
+    """
+    Print the LED spacing the edge coordinates of an array result in and compare it with the one of the strip.
+
+    This also shows LEDs that are missing at the ends of the strip, which leave no gap in the image. It is not
+    known which of the edge coordinates is wrong, so a difference is warned about, but not corrected.
+
+    :param led_array: Index of the LED array.
+    :type led_array: int
+    :param num_leds: Number of LEDs in the array.
+    :type num_leds: int
+    :param num_spacings: Number of spacings between the edge LEDs.
+    :type num_spacings: int
+    :param edge_distance: Distance [m] between the coordinates of the edge LEDs.
+    :type edge_distance: float
+    :param led_pitch: Distance [m] between adjacent LEDs on the strip, None if it is not known.
+    :type led_pitch: float or None
+    """
+    print(f'LED array {led_array}: {num_leds} LEDs, {num_spacings} spacings of '
+          f'{1000 * edge_distance / num_spacings:.2f} mm between edge coordinates {edge_distance:.3f} m apart')
+    if led_pitch is None:
+        return
+    length = num_spacings * led_pitch
+    if abs(edge_distance - length) > LENGTH_TOLERANCE:
+        warnings.warn(f'LED array {led_array}: the edge coordinates are {edge_distance:.3f} m apart, but '
+                      f'{num_spacings} spacings of led_pitch = {led_pitch:g} m are {length:.3f} m long, a difference '
+                      f'of {1000 * (edge_distance - length):+.0f} mm. The LEDs are placed by the edge coordinates. '
+                      f'Check in config.ini that led_array_edge_coordinates holds the centres of the very LEDs '
+                      f'named in led_array_edge_indices, which are not the ends of the strip if LEDs are missing '
+                      f'there, and that led_pitch is right.')
 
 
 # uses least squares to fit a plane through the points, projects the points onto the plane and changes the coordinate
@@ -135,29 +261,6 @@ def _calculate_2d_coordinates(points: np.ndarray) -> np.ndarray:
     projections = _project_points_to_plane(points, plane)
     return _get_plane_coordinates(projections, plane)
 
-
-def _orth_projection(point: np.ndarray, led_array, point_on_led_array: np.ndarray) -> np.ndarray:
-    """
-    Project a point orthogonally onto a LED array.
-
-    :param point: The point to project.
-    :type point: np.ndarray
-    :param led_array: The LED array's direction vector.
-    :type led_array: np.ndarray
-    :param point_on_led_array: A point on the LED array.
-    :type point_on_led_array: np.ndarray
-    :return: The orthogonal projection of the point onto the LED array.
-    :rtype: np.ndarray
-    """
-    # normalized direction vector of LED array
-    led_array_hat = (led_array / np.linalg.norm(led_array)).flatten()
-
-    # vector between the LED array and the normalized direction vector of the LED array
-    led_array_pos = point_on_led_array.flatten() - point_on_led_array.flatten().dot(led_array_hat) * led_array_hat
-
-    # projection of the point onto the LED array
-    projection = point.flatten().dot(led_array_hat) * led_array_hat + led_array_pos
-    return projection
 
 def _fit_plane(points: np.ndarray) -> np.ndarray:
     """

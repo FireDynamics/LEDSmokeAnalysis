@@ -18,6 +18,12 @@ REMOVED_OPTIONS = {
 }
 
 
+# Values of led_placement: how -coord places the LEDs between the edge LEDs of an array.
+EQUAL_SPACING = 'equal_spacing'
+PIXEL_INTERPOLATION = 'pixel_interpolation'  # legacy, the method of LEDSA up to 0.13.0
+LED_PLACEMENTS = (EQUAL_SPACING, PIXEL_INTERPOLATION)
+
+
 class ConfigData(cp.ConfigParser):
     """
     Class responsible for handling configuration data related to LEDSA.
@@ -30,7 +36,8 @@ class ConfigData(cp.ConfigParser):
                  first_img_experiment_id=None, last_img_experiment_id=None, ref_img_id=None, ignore_led_indices=None,
                  led_array_edge_indices=None, led_array_edge_coordinates=None, first_img_analysis_id=None,
                  last_img_analysis_id=None, num_skip_imgs=0, ref_img_experiment_ids=None, num_skip_leds=0,
-                 merge_led_array_indices=None, farfield_distances=None):  # TODO: merge LED arrays
+                 merge_led_array_indices=None, farfield_distances=None, led_pitch=None,
+                 led_placement=EQUAL_SPACING):  # TODO: merge LED arrays
         """
         :param load_config_file: Determines whether to load the config file on initialization. Defaults to True.
         :type load_config_file: bool
@@ -97,6 +104,12 @@ class ConfigData(cp.ConfigParser):
             the pedestal of farbg_sum_col_val is estimated in, e.g. '150 300'. None, the default, estimates no
             pedestal: step 3 writes sum_col_val, mean_col_val and max_col_val only.
         :type farfield_distances: str or None
+        :param led_pitch: Distance [m] between adjacent LEDs on the strips, e.g. 0.016667 for 60 LEDs per metre.
+            The coordinates step checks the edge coordinates with it. None, the default, skips the check.
+        :type led_pitch: float or None
+        :param led_placement: How the coordinates step places the LEDs between the edge LEDs of an array:
+            'equal_spacing', the default, or the legacy 'pixel_interpolation' of LEDSA up to 0.13.0.
+        :type led_placement: str
         """
         cp.ConfigParser.__init__(self, allow_no_value=True)
         if load_config_file:
@@ -160,8 +173,21 @@ class ConfigData(cp.ConfigParser):
             self['analyse_positions']['   led_array_edge_indices'] = str(led_array_edge_indices)
             self.set('analyse_positions', '   # Six coordinates per led array representing the physical positions of '
                                           'the')
-            self.set('analyse_positions', '   # edges given in led_array_edge_indices.')
+            self.set('analyse_positions', '   # edges given in led_array_edge_indices, measured at the centres of '
+                                          'these two LEDs.')
             self['analyse_positions']['   led_array_edge_coordinates'] = str(led_array_edge_coordinates)
+            self.set('analyse_positions', '   # How -coord places the LEDs between the edges of an array, which has '
+                                          'to be straight:')
+            self.set('analyse_positions', '   # equal_spacing puts them at equal distances from each other.')
+            self.set('analyse_positions', '   # pixel_interpolation (legacy) interpolates their pixel positions, as '
+                                          'LEDSA up to 0.13.0 did.')
+            self.set('analyse_positions', '   # It ignores the perspective and the distortion of the lens, use it to '
+                                          'reproduce earlier results.')
+            self['analyse_positions']['   led_placement'] = str(led_placement)
+            self.set('analyse_positions', '   # Distance [m] between adjacent LEDs on the strips, e.g. 0.016667 for '
+                                          '60 LEDs per metre.')
+            self.set('analyse_positions', '   # -coord warns if the edge coordinates do not match it. None: no check.')
+            self['analyse_positions']['   led_pitch'] = str(led_pitch)
             self.set('analyse_positions', '   # Indices of the LED arrays to merge for further analysis.')
             self['analyse_positions']['   merge_led_array_indices'] = str(merge_led_array_indices)
 
@@ -250,6 +276,46 @@ class ConfigData(cp.ConfigParser):
             raise ValueError(f"ref_img_experiment_ids of config.ini holds '{raw}', while it takes the "
                              f"experiment IDs of the images used for normalization, separated by "
                              f"spaces, or None.")
+
+    def get_led_pitch(self) -> Optional[float]:
+        """
+        Distance between adjacent LEDs on the strips, which the edge coordinates are checked with.
+
+        A configuration written before the option existed holds none, which is read as None.
+
+        :return: The configured distance [m], or None if it is not given.
+        :rtype: Optional[float]
+        :raises ValueError: If the option holds something other than a positive, finite number.
+        """
+        raw = self.get('analyse_positions', 'led_pitch').strip()
+        if raw.lower() == 'none' or raw == '':
+            return None
+        try:
+            led_pitch = float(raw)
+        except ValueError:
+            led_pitch = np.nan
+        if not np.isfinite(led_pitch) or led_pitch <= 0:
+            raise ValueError(f"led_pitch of config.ini holds '{raw}', while it takes the distance [m] between "
+                             f"adjacent LEDs on the strips as a positive number, e.g. 0.016667 for 60 LEDs per "
+                             f"metre, or None.")
+        return led_pitch
+
+    def get_led_placement(self) -> Optional[str]:
+        """
+        How the coordinates step places the LEDs between the edge LEDs of an array.
+
+        :return: One of LED_PLACEMENTS, or None if the configuration does not say, as one written before the
+            option existed.
+        :rtype: Optional[str]
+        :raises ValueError: If the option holds anything else.
+        """
+        raw = self.get('analyse_positions', 'led_placement').strip()
+        if raw.lower() == 'none' or raw == '':
+            return None
+        if raw.lower() not in LED_PLACEMENTS:
+            raise ValueError(f"led_placement of config.ini holds '{raw}', while it takes {EQUAL_SPACING} or "
+                             f"{PIXEL_INTERPOLATION}, without a comment on the same line.")
+        return raw.lower()
 
     def get2dnparray(self, section, option, num_col=2, dtype=int) -> np.ndarray:
         """
