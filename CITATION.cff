@@ -1,0 +1,75 @@
+cff-version: 1.2.0
+message: >-
+  If you use LEDSA, please cite the version you used as given below, together
+  with the papers on the method listed under references.
+type: software
+title: "LEDSA – LEDSmokeAnalysis"
+abstract: >-
+  LEDSA (LEDSmokeAnalysis) is a Python package for the computation of spatially
+  and temporally resolved light extinction coefficients from photometric
+  measurements. It captures the change in intensity of individual light sources
+  due to fire-induced smoke in images taken with commercially available digital
+  cameras.
+authors:
+  - given-names: Kristian
+    family-names: Börger
+    email: boerger@uni-wuppertal.de
+    affiliation: University of Wuppertal
+  - given-names: Lukas
+    family-names: Arnold
+    email: arnold@uni-wuppertal.de
+    affiliation: University of Wuppertal
+version: 0.13.0
+date-released: 2026-11-11
+commit: 8555ca074816d070453c9fdbdd8170ec166ec503
+license: MIT
+repository-code: "https://github.com/FireDynamics/LEDSmokeAnalysis"
+repository-artifact: "https://pypi.org/project/ledsa/0.13.0/"
+url: "https://firedynamics.github.io/LEDSmokeAnalysis/"
+keywords:
+  - fire safety
+  - smoke
+  - light extinction coefficient
+  - photometry
+  - visibility
+references:
+  - type: article
+    title: >-
+      Remote Sensing of the Light-Obscuring Smoke Properties in Real-Scale
+      Fires Using a Photometric Measurement Method
+    authors:
+      - given-names: Kristian
+        family-names: Börger
+      - given-names: Alexander
+        family-names: Belt
+      - given-names: Thorsten
+        family-names: Schultze
+      - given-names: Lukas
+        family-names: Arnold
+    journal: Fire Technology
+    volume: 60
+    issue: "1"
+    start: "19"
+    end: "45"
+    year: 2024
+    doi: 10.1007/s10694-023-01470-z
+  - type: article
+    title: >-
+      Spatiotemporal measurement of light extinction coefficients in
+      compartment fires
+    authors:
+      - given-names: Lukas
+        family-names: Arnold
+      - given-names: Alexander
+        family-names: Belt
+      - given-names: Thorsten
+        family-names: Schultze
+      - given-names: Lea
+        family-names: Sichma
+    journal: Fire and Materials
+    volume: 45
+    issue: "8"
+    start: "1075"
+    end: "1084"
+    year: 2021
+    doi: 10.1002/fam.2841
